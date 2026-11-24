@@ -11,3 +11,4 @@ wheels/
 .env
 *.session
 data/
+.DS_Store
