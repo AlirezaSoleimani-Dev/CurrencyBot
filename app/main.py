@@ -1,10 +1,9 @@
 import asyncio
-import base64
-import binascii
 import logging
-from urllib.parse import parse_qs, urlparse
+import secrets
+from pathlib import Path
 
-from telethon import TelegramClient, connection, events
+from telethon import TelegramClient, connection, events, functions
 
 from app.bot.alert_monitor import monitor_price_alerts
 from app.bot.handlers import CurrencyBotHandlers
@@ -15,27 +14,96 @@ from app.currency.alert_store import SQLiteAlertStore
 from app.currency.formatter import CurrencyFormatter
 from app.currency.history_cache import SQLiteHistoryCache
 from app.currency.service import CurrencyService
+from app.mtproxy import MTProxy, MTProxyRegistry, probe_telegram_proxy
 
 logger = logging.getLogger(__name__)
 
 
-def normalize_mtproxy_secret(secret: str) -> str:
-    """Convert base64 dd-secrets to the hex form Telethon parses correctly."""
-    secret = secret.strip()
-    if secret[:2].lower() in ("dd", "ee"):
-        return secret
+def create_telegram_client(proxy: MTProxy, handlers: CurrencyBotHandlers):
+    client = TelegramClient(
+        Config.TELEGRAM_SESSION,
+        int(Config.TELEGRAM_API_ID),
+        Config.TELEGRAM_API_HASH,
+        connection=connection.ConnectionTcpMTProxyRandomizedIntermediate,
+        proxy=proxy.telethon_proxy(),
+    )
+    client.add_event_handler(handlers.handle_message, events.NewMessage(incoming=True))
+    return client
 
+
+async def keep_telegram_connection_alive(client: TelegramClient) -> None:
+    while True:
+        await asyncio.sleep(Config.MT_PROXY_HEARTBEAT_INTERVAL)
+        await asyncio.wait_for(
+            client(functions.PingRequest(ping_id=secrets.randbits(63))),
+            timeout=Config.MT_PROXY_HEARTBEAT_TIMEOUT,
+        )
+        if not client.is_connected():
+            raise ConnectionError("Telegram client disconnected after heartbeat")
+        logger.debug("Telegram MTProto heartbeat succeeded")
+
+
+async def serve_until_connection_lost(
+    client: TelegramClient,
+    alert_store: SQLiteAlertStore,
+    currency_service: CurrencyService,
+) -> None:
+    heartbeat_task = asyncio.create_task(
+        keep_telegram_connection_alive(client), name="telegram-heartbeat"
+    )
+    alert_task = asyncio.create_task(
+        monitor_price_alerts(client, alert_store, currency_service),
+        name="price-alert-monitor",
+    )
+    disconnected_task = asyncio.create_task(
+        client.run_until_disconnected(), name="telegram-disconnect-waiter"
+    )
+    tasks = (heartbeat_task, alert_task, disconnected_task)
     try:
-        padding = "=" * (-len(secret) % 4)
-        decoded = base64.b64decode(secret + padding, validate=True)
-    except (ValueError, binascii.Error):
-        return secret
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if heartbeat_task in done:
+            heartbeat_task.result()
+        if disconnected_task in done:
+            disconnected_task.result()
+        if alert_task in done:
+            alert_task.result()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Telegram connection or background task stopped")
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.disconnect()
 
-    # These links encode the 0xdd marker plus the 16-byte MTProxy key as base64.
-    # Telethon's base64 path truncates the 17-byte value without removing the marker.
-    if len(decoded) == 17 and decoded[0] == 0xDD:
-        return "dd" + decoded[1:].hex()
-    return secret
+
+async def start_bot_client(
+    client: TelegramClient,
+    proxy: MTProxy,
+    api_id: int,
+    api_hash: str,
+) -> bool:
+    try:
+        await client.start(bot_token=Config.TELEGRAM_BOT_TOKEN)
+        return True
+    except Exception as exc:
+        await client.disconnect()
+        if await probe_telegram_proxy(
+            proxy,
+            api_id,
+            api_hash,
+            timeout=Config.MT_PROXY_PROBE_TIMEOUT,
+        ):
+            raise
+        logger.error(
+            "Bot connection failed through MTProto proxy %s:%s (%s)",
+            proxy.host,
+            proxy.port,
+            type(exc).__name__,
+        )
+        return False
 
 
 async def main():
@@ -52,22 +120,27 @@ async def main():
         raise RuntimeError(
             "Missing required environment variables: " + ", ".join(missing)
         )
+    timing_values = (
+        Config.MT_PROXY_HEARTBEAT_INTERVAL,
+        Config.MT_PROXY_HEARTBEAT_TIMEOUT,
+        Config.MT_PROXY_PROBE_TIMEOUT,
+        Config.MT_PROXY_RETRY_INTERVAL,
+    )
+    if any(value <= 0 for value in timing_values):
+        raise RuntimeError("MT_PROXY timing values must all be positive seconds")
 
-    if Config.MT_PROXY_URL:
-        proxy_params = parse_qs(urlparse(Config.MT_PROXY_URL).query)
-        proxy_host = proxy_params.get("server", [None])[0]
-        proxy_port = proxy_params.get("port", [None])[0]
-        proxy_secret = proxy_params.get("secret", [None])[0]
-    else:
-        proxy_host = Config.MT_PROXY_HOST
-        proxy_port = Config.MT_PROXY_PORT
-        proxy_secret = Config.MT_PROXY_SECRET
-
-    if not all((proxy_host, proxy_port, proxy_secret)):
-        raise RuntimeError(
-            "Set MT_PROXY_URL to your tg://proxy link, or set "
-            "MT_PROXY_HOST, MT_PROXY_PORT, and MT_PROXY_SECRET"
-        )
+    api_id = int(Config.TELEGRAM_API_ID)
+    api_hash = Config.TELEGRAM_API_HASH
+    proxy = MTProxy.from_environment(
+        Config.MT_PROXY_URL,
+        Config.MT_PROXY_HOST,
+        Config.MT_PROXY_PORT,
+        Config.MT_PROXY_SECRET,
+    )
+    configured_proxy = proxy
+    registry = MTProxyRegistry(
+        Path(Config.HISTORY_CACHE_DB).with_name("proxy-candidates.sqlite3")
+    )
 
     currency_provider = NerkhAraProvider()
     history_cache = SQLiteHistoryCache(Config.HISTORY_CACHE_DB, currency_provider)
@@ -80,39 +153,71 @@ async def main():
         alert_store=alert_store,
     )
 
-    client = TelegramClient(
-        Config.TELEGRAM_SESSION,
-        int(Config.TELEGRAM_API_ID),
-        Config.TELEGRAM_API_HASH,
-        connection=connection.ConnectionTcpMTProxyRandomizedIntermediate,
-        proxy=(
-            proxy_host,
-            int(proxy_port),
-            normalize_mtproxy_secret(proxy_secret),
-        ),
-    )
-    client.add_event_handler(
-        handlers.handle_message,
-        events.NewMessage(incoming=True),
-    )
-
-    alert_task = None
-    try:
-        await client.start(bot_token=Config.TELEGRAM_BOT_TOKEN)
-        logger.info("Bot is connected through the MTProto proxy")
-        alert_task = asyncio.create_task(
-            monitor_price_alerts(
-                client,
-                alert_store,
-                currency_service,
+    while True:
+        if not await probe_telegram_proxy(
+            proxy,
+            api_id,
+            api_hash,
+            timeout=Config.MT_PROXY_PROBE_TIMEOUT,
+        ):
+            logger.warning(
+                "Current MTProto proxy %s:%s is not responding to Telegram",
+                proxy.host,
+                proxy.port,
             )
+            proxy = await registry.find_first_working(
+                api_id,
+                api_hash,
+                exclude={proxy.key},
+            )
+            if proxy is None:
+                proxy = configured_proxy
+                logger.warning(
+                    "No replacement MTProto proxy is available; retrying in %ss",
+                    Config.MT_PROXY_RETRY_INTERVAL,
+                )
+                await asyncio.sleep(Config.MT_PROXY_RETRY_INTERVAL)
+                continue
+
+        client = create_telegram_client(proxy, handlers)
+        if not await start_bot_client(client, proxy, api_id, api_hash):
+            proxy = await registry.find_first_working(
+                api_id,
+                api_hash,
+                exclude={proxy.key},
+            )
+            if proxy is None:
+                proxy = configured_proxy
+                await asyncio.sleep(Config.MT_PROXY_RETRY_INTERVAL)
+            continue
+
+        await registry.remember_active(proxy)
+        logger.info(
+            "Bot connected to Telegram through MTProto proxy %s:%s (%s)",
+            proxy.host,
+            proxy.port,
+            proxy.source,
         )
-        await client.run_until_disconnected()
-    finally:
-        if alert_task:
-            alert_task.cancel()
-            await asyncio.gather(alert_task, return_exceptions=True)
-        await client.disconnect()
+        await serve_until_connection_lost(client, alert_store, currency_service)
+
+        logger.warning(
+            "Telegram connection through %s:%s was lost; searching for a replacement",
+            proxy.host,
+            proxy.port,
+        )
+        failed_proxy = proxy
+        proxy = await registry.find_first_working(
+            api_id,
+            api_hash,
+            exclude={failed_proxy.key},
+        )
+        if proxy is None:
+            logger.warning(
+                "No replacement MTProto proxy is available; retrying in %ss",
+                Config.MT_PROXY_RETRY_INTERVAL,
+            )
+            proxy = failed_proxy
+            await asyncio.sleep(Config.MT_PROXY_RETRY_INTERVAL)
 
 
 if __name__ == "__main__":
