@@ -15,8 +15,14 @@ MT_PROXY_URL=tg://proxy?server=proxy.example.com&port=443&secret=your_mtproxy_se
 # MT_PROXY_HOST=proxy.example.com
 # MT_PROXY_PORT=443
 # MT_PROXY_SECRET=your_mtproxy_secret
+MT_PROXY_HEARTBEAT_INTERVAL=60
+MT_PROXY_HEARTBEAT_TIMEOUT=20
+MT_PROXY_PROBE_TIMEOUT=10
+MT_PROXY_RETRY_INTERVAL=30
 LOG_LEVEL=INFO
 ```
+
+At startup the bot verifies the configured proxy with a Telegram MTProto ping. It repeats a heartbeat every 60 seconds while running. If Telegram stops replying, the bot checks public proxy candidates in small batches of three, switches to one that answers Telegram, and reconnects automatically. Candidate and last-working proxy details are cached beside the history database, in the persistent Docker volume. The four `MT_PROXY_*` timing values above are optional and can be adjusted in seconds.
 
 Build and start the bot:
 
